@@ -64,10 +64,10 @@ export default function Operations() {
               <MarketMini symbol="QQQ" enabled={Boolean(status?.credentials_configured)} />
             </div>
           </Panel>
-          <Panel title="Signal ledger" subtitle="Deterministic scores are setup quality, not calibrated win probabilities">
+          <Panel title="Signal ledger" subtitle="Latest scored signals across sessions; scores are setup quality, not calibrated win probabilities">
             {status?.latest_signals.length ? (
-              <div className="table-wrap"><table className="data-table"><thead><tr><th>Time ET</th><th>Setup</th><th>Direction</th><th>Regime</th><th className="text-right">Score</th><th>Decision</th></tr></thead><tbody>
-                {status.latest_signals.map((signal) => <tr key={signal.id}><td>{formatTime(signal.created_at)}</td><td><strong>{signal.underlying}</strong><span className="block text-[10px] text-muted-foreground">{strategyName(signal.strategy)}</span></td><td className={signal.direction === 'call' ? 'text-positive' : 'text-negative'}>{signal.direction.toUpperCase()}</td><td>{signal.regime}</td><td className="text-right font-medium">{signal.score.toFixed(1)}</td><td><Badge tone={signal.qualified ? 'positive' : 'neutral'}>{signal.qualified ? 'Qualified' : 'Rejected'}</Badge></td></tr>)}
+              <div className="table-wrap"><table className="data-table"><thead><tr><th>Date / time ET</th><th>Setup</th><th>Direction</th><th>Regime</th><th className="text-right">Score</th><th>Decision</th></tr></thead><tbody>
+                {status.latest_signals.map((signal) => <tr key={signal.id}><td>{formatTime(signal.created_at, true)}</td><td><strong>{signal.underlying}</strong><span className="block text-[10px] text-muted-foreground">{strategyName(signal.strategy)}</span></td><td className={signal.direction === 'call' ? 'text-positive' : 'text-negative'}>{signal.direction.toUpperCase()}</td><td>{signal.regime}</td><td className="text-right font-medium">{signal.score.toFixed(1)}</td><td><Badge tone={signal.qualified ? 'positive' : 'neutral'}>{signal.qualified ? 'Qualified' : 'Rejected'}</Badge></td></tr>)}
               </tbody></table></div>
             ) : <EmptyState title="No scored signals yet" description="Signals appear only after closed-candle setups and actual option liquidity have been evaluated." />}
           </Panel>
@@ -100,8 +100,14 @@ export default function Operations() {
 
 function OpportunityPanel({ diagnostics }: { diagnostics?: OpportunityDiagnostics | null }) {
   const execution = diagnostics?.execution
-  return <Panel title="Opportunity Diagnostics" subtitle={diagnostics?.last_successful_scan ? `Last successful scan ${formatTime(diagnostics.last_successful_scan)} ET` : 'Waiting for a successful market scan'}
-    action={<Badge tone={diagnostics?.scan_warning ? 'negative' : 'neutral'}>{diagnostics?.scan_warning ? 'Evaluation blocked' : 'Scanner status'}</Badge>}>
+  const entryCutoff = diagnostics?.evaluation_status === 'ENTRY_CUTOFF'
+  const riskBlocked = diagnostics?.evaluation_status === 'RISK_BLOCKED'
+  const subtitle = entryCutoff || riskBlocked
+    ? `${entryCutoff ? 'New-entry cutoff passed' : 'New entries blocked by risk controls'} · scanner heartbeat ${formatTime(diagnostics?.last_scan_at)} ET`
+    : diagnostics?.last_successful_scan ? `Last successful scan ${formatTime(diagnostics.last_successful_scan)} ET` : 'Waiting for a successful market scan'
+  const statusLabel = diagnostics?.scan_warning ? 'Evaluation blocked' : entryCutoff ? 'Entries closed' : riskBlocked ? 'Risk blocked' : 'Scanner status'
+  return <Panel title="Opportunity Diagnostics" subtitle={subtitle}
+    action={<Badge tone={diagnostics?.scan_warning ? 'negative' : 'neutral'}>{statusLabel}</Badge>}>
     {diagnostics?.scan_warning && <div className="alert-critical mb-4" role="alert"><CircleAlert size={17} /><span>The market is open, but no scan has completed recently. The bot is unable to evaluate opportunities.</span></div>}
     <div className="grid gap-3 md:grid-cols-2">
       {(['SPY', 'QQQ'] as const).map((symbol) => {

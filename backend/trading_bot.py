@@ -727,7 +727,7 @@ class TradingBot:
             check("state", pending == 0, f"{pending} unresolved local orders" if pending else "No unresolved local orders")
         except Exception as exc:
             check("state", False, str(exc))
-        return {"ready": all(item["passed"] for item in checks), "checks": checks}
+        return {"ready": all(item["passed"] for item in checks), "checks": checks, "clock": clock}
 
     def start_entries(self) -> None:
         with self.session_factory() as session:
@@ -742,6 +742,12 @@ class TradingBot:
         blocking = [check for check in result["checks"] if not check["passed"] and check["name"] != "options_data"]
         if blocking:
             raise RuntimeError("Preflight failed: " + "; ".join(check["detail"] for check in blocking))
+        clock = result.get("clock") or {}
+        if clock.get("is_open"):
+            close_raw = clock.get("next_close")
+            session_close = datetime.fromisoformat(str(close_raw).replace("Z", "+00:00")) if close_raw else None
+            if not self.risk.entry_time_allowed(settings, datetime.now(timezone.utc), session_close):
+                raise RuntimeError("The new-entry cutoff has passed; entries cannot be restarted during this session")
         option_warnings = [check["detail"] for check in result["checks"]
                            if not check["passed"] and check["name"] == "options_data"]
         if option_warnings:

@@ -198,6 +198,7 @@ export interface OpportunitySymbol {
 export interface OpportunityDiagnostics {
   symbols: OpportunitySymbol[]
   readiness: DataReadiness | null
+  last_scan_at: string | null
   last_successful_scan: string | null
   scan_warning: boolean
   evaluation_status: string

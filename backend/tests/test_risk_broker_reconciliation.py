@@ -71,6 +71,31 @@ def test_early_close_deadlines_adjust():
     assert result["target_flat"].hour == 12 and result["target_flat"].minute == 45
 
 
+def test_start_entries_rejects_resume_after_entry_cutoff(monkeypatch):
+    current = [datetime(2026, 12, 10, 19, 0, tzinfo=timezone.utc)]
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current[0] if tz else current[0].replace(tzinfo=None)
+
+    monkeypatch.setattr("backend.trading_bot.datetime", FixedDateTime)
+    bot = TradingBot(Environment(), SessionLocal)
+    monkeypatch.setattr(bot, "preflight", lambda mode, strict_fresh: {
+        "ready": True, "checks": [],
+        "clock": {"is_open": True, "next_close": "2026-12-10T21:00:00+00:00"},
+    })
+
+    bot.start_entries()
+    assert bot._entries_enabled
+
+    bot.pause_entries()
+    current[0] = datetime(2026, 12, 10, 20, 42, tzinfo=timezone.utc)
+    with pytest.raises(RuntimeError, match="cutoff has passed"):
+        bot.start_entries()
+    assert not bot._entries_enabled
+
+
 def test_tick_publishes_broker_clock(monkeypatch, account, daily):
     clock = {
         "timestamp": "2026-11-18T12:00:00-05:00",

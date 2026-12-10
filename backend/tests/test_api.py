@@ -94,6 +94,8 @@ def test_diagnostics_empty_and_populated_states(monkeypatch):
     assert item["contracts_rejected"] == 6
     assert item["primary_rejections"] == [{"reason": "INSUFFICIENT_VOLUME", "count": 1}]
     assert response["last_successful_scan"] is not None
+    assert item["last_scan_at"] == response["last_successful_scan"]
+    assert datetime.fromisoformat(item["last_scan_at"]).utcoffset() == timedelta(0)
     assert response["evaluation_status"] == "EVALUATING"
 
 
@@ -120,6 +122,41 @@ def test_diagnostics_distinguishes_scan_stall_from_no_setup(monkeypatch):
         item.last_scan_at = now - timedelta(seconds=121)
         session.commit()
     assert api.get("/api/diagnostics").json()["scan_warning"]
+
+
+def test_diagnostics_cutoff_heartbeat_is_not_a_stall(monkeypatch):
+    monkeypatch.setattr(bot, "snapshot", lambda: {
+        "entries_enabled": True, "clock": {"is_open": True}, "readiness": None,
+    })
+    api = client()
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        for symbol in ("SPY", "QQQ"):
+            record_scan(session, "paper", symbol, now, {
+                "scan_status": "RISK_BLOCKED", "final_decision": "ENTRY_CUTOFF",
+            })
+    cutoff = api.get("/api/diagnostics").json()
+    assert not cutoff["scan_warning"]
+    assert cutoff["evaluation_status"] == "ENTRY_CUTOFF"
+    assert cutoff["daily_outcome"]["code"] == "ENTRY_CUTOFF"
+    assert not cutoff["daily_outcome"]["execution_blocker"]
+    assert cutoff["last_scan_at"] is not None
+    assert cutoff["last_successful_scan"] is None
+
+    with SessionLocal() as session:
+        for item in session.query(OpportunityDiagnosticRecord).all():
+            item.last_scan_at = now - timedelta(seconds=121)
+        session.commit()
+    assert api.get("/api/diagnostics").json()["scan_warning"]
+
+    with SessionLocal() as session:
+        for symbol in ("SPY", "QQQ"):
+            record_scan(session, "paper", symbol, now, {
+                "scan_status": "DATA_ERROR", "final_decision": "DATA_NOT_READY",
+            })
+    data_error = api.get("/api/diagnostics").json()
+    assert data_error["scan_warning"]
+    assert data_error["evaluation_status"] == "UNABLE_TO_EVALUATE"
 
 
 def test_diagnostics_execution_metrics(monkeypatch):

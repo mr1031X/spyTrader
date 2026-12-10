@@ -99,16 +99,34 @@ def create_app() -> FastAPI:
             OpportunityDiagnosticRecord.mode == settings.trading_mode,
         ).order_by(OpportunityDiagnosticRecord.underlying)).all()
         runtime = bot.snapshot()
-        successful_times = [item.last_scan_at for item in items
-                            if (item.last_scan or {}).get("scan_status") == "SCANNED" and item.last_scan_at]
-        last_success = max(successful_times) if successful_times else None
-        if last_success and last_success.tzinfo is None:
-            last_success = last_success.replace(tzinfo=timezone.utc)
+        scan_times = [_utc(item.last_scan_at) for item in items if item.last_scan_at]
+        successful_times = [
+            _utc(item.last_scan_at) for item in items
+            if (item.last_scan or {}).get("scan_status") == "SCANNED" and item.last_scan_at
+        ]
+        evaluation_times = [
+            _utc(item.last_scan_at) for item in items
+            if (item.last_scan or {}).get("scan_status") in {"SCANNED", "RISK_BLOCKED"} and item.last_scan_at
+        ]
+        last_scan = max(scan_times, default=None)
+        last_success = max(successful_times, default=None)
+        last_evaluation = max(evaluation_times, default=None)
         active_positions = session.scalar(select(func.count(PositionRecord.id)).where(
             PositionRecord.mode == settings.trading_mode, PositionRecord.status.in_(["open", "closing"]))) or 0
         scan_warning = bool(
             runtime.get("entries_enabled") and (runtime.get("clock") or {}).get("is_open")
-            and not active_positions and (last_success is None or (now - last_success).total_seconds() > 120)
+            and not active_positions and (last_evaluation is None or (now - last_evaluation).total_seconds() > 120)
+        )
+        entry_cutoff = bool(items) and all(
+            (item.last_scan or {}).get("final_decision") == "ENTRY_CUTOFF" for item in items
+        )
+        risk_blocked = bool(items) and all(
+            (item.last_scan or {}).get("scan_status") == "RISK_BLOCKED" for item in items
+        )
+        evaluation_status = (
+            "UNABLE_TO_EVALUATE" if scan_warning else
+            "ENTRY_CUTOFF" if entry_cutoff else
+            "RISK_BLOCKED" if risk_blocked else "EVALUATING"
         )
         execution = _execution_metrics(session, settings.trading_mode, now)
         funnel = {
@@ -123,9 +141,9 @@ def create_app() -> FastAPI:
         return {
             "symbols": [_diagnostic_dict(item) for item in items],
             "readiness": runtime.get("readiness"),
-            "last_successful_scan": _iso(last_success), "scan_warning": scan_warning,
-            "evaluation_status": "UNABLE_TO_EVALUATE" if scan_warning else "EVALUATING",
-            "funnel": funnel, "daily_outcome": _daily_outcome(scan_warning, funnel),
+            "last_scan_at": _iso(last_scan), "last_successful_scan": _iso(last_success),
+            "scan_warning": scan_warning, "evaluation_status": evaluation_status,
+            "funnel": funnel, "daily_outcome": _daily_outcome(scan_warning, funnel, evaluation_status),
             "execution": execution,
             "updated_at": now.isoformat(),
         }
@@ -386,7 +404,14 @@ def create_app() -> FastAPI:
     return app
 
 
-def _iso(value):
+def _utc(value: datetime | None):
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _iso(value: datetime | None):
+    value = _utc(value)
     return value.isoformat() if value else None
 
 
@@ -461,9 +486,13 @@ def _diagnostic_dict(item: OpportunityDiagnosticRecord):
     }
 
 
-def _daily_outcome(scan_warning: bool, funnel: dict[str, int]) -> dict[str, str | bool]:
+def _daily_outcome(scan_warning: bool, funnel: dict[str, int], evaluation_status: str = "EVALUATING") -> dict[str, str | bool]:
     if scan_warning:
         code, detail, blocker = "UNABLE_TO_EVALUATE", "The scan loop is not completing during market hours.", True
+    elif evaluation_status == "ENTRY_CUTOFF":
+        code, detail, blocker = "ENTRY_CUTOFF", "The new-entry cutoff has passed. The scanner is responsive, but no further entries will be evaluated today.", False
+    elif evaluation_status == "RISK_BLOCKED":
+        code, detail, blocker = "RISK_BLOCKED", "New entries are blocked by risk controls. The scanner is responsive.", False
     elif not funnel["candidates"]:
         code, detail, blocker = "NO_QUALIFIED_OPPORTUNITY", "Scans completed, but no raw technical candidates were generated.", False
     elif not funnel["score_qualified"]:
