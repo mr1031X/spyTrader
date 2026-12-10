@@ -21,7 +21,7 @@ from .database import (
     AccountSnapshot, DailyState, EventLog, OpportunityDiagnosticRecord, OrderRecord, PositionRecord, SessionLocal,
     SettingsRecord, SignalRecord, TradeRecord, WeeklyState, get_settings, log_event, save_settings, utcnow,
 )
-from .diagnostics import record_scan
+from .diagnostics import record_option_observations, record_scan
 from .execution import ACTIVE_ORDER_STATES, ExecutionEngine
 from .history import HistoricalBarCache
 from .indicators import closed_candles, compute_indicators, resample_candles
@@ -436,7 +436,9 @@ class TradingBot:
                 self._record_opportunity(settings, symbol, now, payload)
                 continue
 
-            selector = OptionSelector(self._broker, self._market)
+            selector = OptionSelector(
+                self._broker, self._market, observation_callback=self._record_option_observations,
+            )
             for candidate in candidates:
                 event_key = candidate.event_key or f"{candidate.strategy}:{candidate.reference_price}"
                 identity = (symbol, candidate.strategy, candidate.direction, event_key)
@@ -546,9 +548,15 @@ class TradingBot:
                 )
                 explanation["position_size"] = size.__dict__
                 if size.quantity < 1:
-                    summary["rejection"] = "INSUFFICIENT_BUYING_POWER"
-                    payload["rejection_reasons"].append("INSUFFICIENT_BUYING_POWER")
-                    self._reject_signal(signal_id, "INSUFFICIENT_BUYING_POWER", explanation, scored=scored)
+                    code = size.affordability_rejection or "INSUFFICIENT_BUYING_POWER"
+                    summary["rejection"] = code
+                    payload["rejection_reasons"].append(code)
+                    detail = (
+                        f"One contract costs ${size.one_contract_cost:.2f}; "
+                        f"requires {size.required_one_contract_allocation_percent:.2f}% of equity; "
+                        f"maximum allocation is {settings.max_allocation_percent:.2f}%"
+                    )
+                    self._reject_signal(signal_id, code, explanation, detail, scored)
                     continue
                 with self.session_factory() as session:
                     record = session.get(SignalRecord, signal_id)
@@ -638,12 +646,25 @@ class TradingBot:
             record.rejection_reason = f"{code}: {detail}" if detail else code
             session.commit()
 
+    def _record_option_observations(self, candidate, settings: BotSettings, snapshots) -> None:
+        with self.session_factory() as session:
+            record_option_observations(session, settings.trading_mode, candidate, snapshots)
+
     def _record_opportunity(self, settings: BotSettings, symbol: str, now: datetime,
                             payload: dict[str, Any]) -> None:
+        candidates = payload.get("candidates", [])
         payload["signals_rejected"] = (
             sum(not item.get("candidate", False) for item in payload.get("strategies", []))
-            + sum(bool(item.get("rejection")) for item in payload.get("candidates", []))
+            + sum(bool(item.get("rejection")) for item in candidates)
         )
+        payload["raw_candidates"] = len(candidates)
+        payload["score_qualified"] = sum(
+            "score" in item and item.get("rejection") not in {"SIGNAL_SCORE_TOO_LOW", "ML_FILTER_REJECTED"}
+            for item in candidates
+        )
+        payload["contract_eligible"] = payload["score_qualified"]
+        payload["risk_approved"] = int(payload.get("qualified_signals", 0))
+        payload["orders_submitted"] = int(payload.get("final_decision") == "ORDER_SUBMITTED")
         try:
             with self.session_factory() as session:
                 record_scan(session, settings.trading_mode, symbol, now, payload)
@@ -711,6 +732,8 @@ class TradingBot:
     def start_entries(self) -> None:
         with self.session_factory() as session:
             settings = get_settings(session)
+        if settings.trading_profile == "aggressive_paper" and settings.trading_mode != "paper":
+            raise RuntimeError("Aggressive Paper cannot enable entries outside Alpaca Paper")
         if settings.trading_mode == "live" and not (
             settings.live_trading_enabled and self.env.live_trading_enabled
         ):
@@ -758,6 +781,8 @@ class TradingBot:
                 PositionRecord.status.in_(["open", "closing"]))) or 0
         if open_positions:
             raise RuntimeError("Close all positions before changing broker environments")
+        if reviewed_settings.trading_profile == "aggressive_paper":
+            raise RuntimeError("Aggressive Paper cannot be activated with live credentials")
         live = reviewed_settings.model_copy(update={"trading_mode": "live", "live_trading_enabled": False})
         result = self.preflight("live", strict_fresh=True)
         if not result["ready"]:

@@ -245,6 +245,132 @@ def trend_continuation(underlying: str, one: pd.DataFrame, five: pd.DataFrame,
     return _continuation_detail(underlying, one, five, opening_minutes).candidate
 
 
+def _directional_momentum_detail(underlying: str, one: pd.DataFrame, five: pd.DataFrame,
+                                 opening_minutes: int) -> StrategyEvaluation:
+    evaluation = StrategyEvaluation("directional_momentum")
+    i1 = compute_indicators(one, opening_minutes)
+    i5 = compute_indicators(five, opening_minutes)
+    evaluation.trend = classify_trend(i5)
+    evaluation.volatility = classify_volatility(i5)
+    if i1.momentum == 0:
+        evaluation.rejected.append("MOMENTUM_NOT_CONFIRMED")
+        return evaluation
+    direction: Direction = "call" if i1.momentum > 0 else "put"
+    bullish = direction == "call"
+    sign = 1 if bullish else -1
+    evaluation.direction = direction
+    closes = five["close"].astype(float)
+    fast = closes.ewm(span=9, adjust=False).mean()
+    slope = float(fast.iloc[-1] - fast.iloc[-4]) * sign
+    vwap_aligned = (i1.price - i1.vwap) * sign > 0
+    ema_or_slope = (i5.ema9 > i5.ema21 if bullish else i5.ema9 < i5.ema21) or slope > 0
+    recent_momentum = i1.momentum * sign > 0 and abs(i1.price * i1.momentum) >= i1.atr * 0.1
+    established = vwap_aligned and ema_or_slope and recent_momentum
+    evaluation.conditions.update({
+        "established_direction": established, "vwap_alignment": vwap_aligned,
+        "ema_alignment_or_slope": ema_or_slope, "recent_momentum": recent_momentum,
+    })
+    if not vwap_aligned:
+        evaluation.rejected.append("VWAP_MISALIGNMENT")
+    if not ema_or_slope:
+        evaluation.rejected.append("EMA_MISALIGNMENT")
+    if not recent_momentum:
+        evaluation.rejected.append("MOMENTUM_NOT_CONFIRMED")
+    if not established:
+        return evaluation
+
+    current = one.iloc[-1]
+    previous = one.iloc[-2]
+    recent = one.iloc[-6:-1]
+    boundary = float(recent["high"].max() if bullish else recent["low"].min())
+    structure_break = (
+        current["close"] > boundary and previous["close"] <= boundary if bullish else
+        current["close"] < boundary and previous["close"] >= boundary
+    )
+    candle = (current["close"] > current["open"]) if bullish else (current["close"] < current["open"])
+    pullback = (
+        previous["low"] <= i1.ema9 + i1.atr * 0.25 and previous["close"] >= i1.vwap
+        if bullish else previous["high"] >= i1.ema9 - i1.atr * 0.25 and previous["close"] <= i1.vwap
+    )
+    pullback_rejection = pullback and candle and (
+        current["close"] > previous["high"] if bullish else current["close"] < previous["low"]
+    )
+    latest_two = (float(current["close"]) - float(one["close"].iloc[-3])) * sign
+    prior_two = (float(one["close"].iloc[-3]) - float(one["close"].iloc[-5])) * sign
+    acceleration = (
+        (float(current["close"]) - float(previous["close"])) * sign > 0
+        and (float(current["close"]) - float(current["open"])) * sign >= i1.atr * 0.2
+        and latest_two >= max(i1.atr * 0.15, prior_two * 1.25)
+    )
+    trigger = structure_break or pullback_rejection or acceleration
+    if structure_break:
+        setup, anchor = "structure-break", boundary
+    elif pullback_rejection:
+        setup = "pullback-rejection"
+        anchor = float(previous["high"] if bullish else previous["low"])
+    else:
+        setup, anchor = "acceleration", float(previous["close"])
+    entry_distance = (float(current["close"]) - anchor) * sign
+    extension = (i1.price - i1.vwap) * sign / i1.atr
+    secondary = {
+        "ema_confirmation": i5.ema9 > i5.ema21 if bullish else i5.ema9 < i5.ema21,
+        "macd_confirmation": i1.macd_histogram > 0 if bullish else i1.macd_histogram < 0,
+        "volume_confirmation": i1.relative_volume >= 0.8,
+        "candle_confirmation": candle,
+        "structure_confirmation": (
+            five["high"].iloc[-1] > five["high"].iloc[-5] and five["low"].iloc[-1] > five["low"].iloc[-5]
+            if bullish else
+            five["high"].iloc[-1] < five["high"].iloc[-5] and five["low"].iloc[-1] < five["low"].iloc[-5]
+        ),
+    }
+    confirmations = sum(secondary.values())
+    evaluation.conditions.update(secondary)
+    evaluation.conditions.update({
+        "fresh_directional_trigger": trigger, "weighted_confirmation": confirmations >= 3,
+        "acceptable_volatility": classify_volatility(i1) != "extreme" and i1.volatility_ratio >= 0.35,
+        "not_overextended": 0 <= extension <= 2.5,
+        "fresh_entry_location": 0 <= entry_distance <= i1.atr * 0.75,
+    })
+    for condition, code in (
+        ("fresh_directional_trigger", "MOMENTUM_TRIGGER_NOT_CONFIRMED"),
+        ("acceptable_volatility", "UNSTABLE_MARKET"),
+        ("not_overextended", "OVEREXTENDED_PRICE"),
+        ("fresh_entry_location", "ENTRY_LOCATION_TOO_EXTENDED"),
+    ):
+        if not evaluation.conditions[condition]:
+            evaluation.rejected.append(code)
+    if confirmations < 3:
+        evaluation.rejected.append("INSUFFICIENT_WEIGHTED_CONFIRMATION")
+        for condition, code in (
+            ("ema_confirmation", "EMA_MISALIGNMENT"),
+            ("macd_confirmation", "MOMENTUM_NOT_CONFIRMED"),
+            ("volume_confirmation", "INSUFFICIENT_VOLUME"),
+            ("candle_confirmation", "CANDLE_CONFIRMATION_MISSING"),
+            ("structure_confirmation", "TREND_STRUCTURE_MISSING"),
+        ):
+            if not secondary[condition]:
+                evaluation.rejected.append(code)
+    if evaluation.rejected:
+        return evaluation
+    trigger_time = pd.Timestamp(current["timestamp"]).floor("5min")
+    evaluation.candidate = SignalCandidate(
+        underlying, direction, "directional_momentum", evaluation.trend,
+        {"momentum": _momentum(i1, direction), "trend": _trend(i5, direction),
+         "volume": min(i1.relative_volume / 1.5, 1.0), "volatility": _volatility_score(i1, 1.0)},
+        ["Established directional EMA/VWAP context with recent momentum",
+         f"Fresh {setup.replace('-', ' ')} on completed candles",
+         f"{confirmations} of 5 secondary confirmations passed; entry is not overextended"],
+        i1.price, i1.atr, trend=evaluation.trend, volatility=evaluation.volatility,
+        event_key=f"directional-momentum:{setup}:{trigger_time.isoformat()}",
+    )
+    return evaluation
+
+
+def directional_momentum(underlying: str, one: pd.DataFrame, five: pd.DataFrame,
+                         opening_minutes: int) -> SignalCandidate | None:
+    return _directional_momentum_detail(underlying, one, five, opening_minutes).candidate
+
+
 def _confirmed_continuation_detail(underlying: str, one: pd.DataFrame, five: pd.DataFrame,
                                    opening_minutes: int) -> StrategyEvaluation:
     evaluation = StrategyEvaluation("confirmed_trend_continuation")
@@ -385,12 +511,14 @@ class StrategyEngine:
     STRATEGIES = {
         "momentum_breakout": momentum_breakout,
         "trend_continuation": trend_continuation,
+        "directional_momentum": directional_momentum,
         "vwap_reversal": vwap_reversal,
         "confirmed_trend_continuation": confirmed_trend_continuation,
     }
     DETAILED = {
         "momentum_breakout": _breakout_detail,
         "trend_continuation": _continuation_detail,
+        "directional_momentum": _directional_momentum_detail,
         "vwap_reversal": _vwap_detail,
         "confirmed_trend_continuation": _confirmed_continuation_detail,
     }

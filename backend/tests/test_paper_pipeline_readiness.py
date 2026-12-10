@@ -238,3 +238,71 @@ def test_alpaca_paper_limit_order_construction_and_acknowledgement(monkeypatch):
     assert result.broker_order_id == "paper-broker-id"
     assert result.client_order_id == "paper-client-id"
     assert result.status == "accepted"
+
+
+@pytest.mark.parametrize("symbol,direction", [("SPY", "call"), ("QQQ", "put")])
+def test_aggressive_affordability_completes_mocked_entry_reconciliation_and_exit(
+    monkeypatch, account, daily, symbol, direction,
+):
+    from backend.config import aggressive_paper_settings
+    from backend.database import SignalRecord
+
+    bot, broker, _, now = _pipeline_bot(monkeypatch, daily, symbol, direction)
+    settings = aggressive_paper_settings(BotSettings(symbols=[symbol]))
+    candidate = SignalCandidate(
+        symbol, direction, "directional_momentum",
+        "strong bullish" if direction == "call" else "strong bearish",
+        {"momentum": 0.8, "trend": 0.8, "volume": 0.8, "volatility": 0.8},
+        ["weighted test setup"], 600 if symbol == "SPY" else 500, 2,
+        event_key="aggressive-affordability-test",
+    )
+    evaluation = StrategyEvaluation(
+        candidate.strategy, direction=direction, candidate=candidate,
+        trend=candidate.regime, volatility="normal",
+    )
+    monkeypatch.setattr(bot.strategy, "evaluate_detailed", lambda *args, **kwargs: [evaluation])
+    contract = broker.contract
+    bot._market.snapshot = OptionSnapshot(
+        contract, Quote(contract.symbol, 5.94, 6.0, datetime.now(timezone.utc), "alpaca_opra"),
+        0.45 if direction == "call" else -0.45, 0.04, -0.1, 0.3, 1000, 500,
+    )
+
+    bot._scan_entries(settings, account, now)
+
+    assert len(broker.submitted) == 1
+    submitted = broker.submitted[0]
+    assert submitted.qty == 1
+    assert submitted.limit_price == 6.0
+    with SessionLocal() as session:
+        signal = session.scalar(select(SignalRecord).order_by(SignalRecord.created_at.desc()))
+        assert 70 <= signal.score < 90
+        assert signal.qualified
+        sizing = signal.explanation["position_size"]
+        assert sizing["minimum_contract_boost_applied"]
+        assert sizing["allocation_percent"] == pytest.approx(6)
+        assert sizing["capital_allocated"] == 600
+
+    bot._scan_entries(settings, account, now)
+    assert len(broker.submitted) == 1
+
+    broker.orders[0] = replace(
+        submitted, status="filled", filled_qty=1, filled_avg_price=6.0,
+    )
+    bot._execution.sync_orders(settings)
+    with SessionLocal() as session:
+        position = session.scalar(select(PositionRecord))
+        assert position.qty == 1
+        assert position.entry_premium == 6.0
+        assert position.stop_threshold == pytest.approx(5.4)
+
+    wide_exit = Quote(position.contract_symbol, 4.0, 7.0, datetime.now(timezone.utc), "alpaca_opra")
+    bot._execution.request_exit(position.id, "initial_stop", wide_exit, settings)
+    with SessionLocal() as session:
+        position = session.get(PositionRecord, position.id)
+        assert position.status == "closed"
+        assert position.qty == 0
+        closing_order = session.scalar(select(OrderRecord).where(OrderRecord.side == "sell"))
+        assert closing_order.position_intent == "sell_to_close"
+    sells = [order for order in broker.submitted if order.side == "sell"]
+    assert len(sells) == 1
+    assert sells[0].qty == 1

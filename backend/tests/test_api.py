@@ -157,3 +157,30 @@ def test_diagnostics_execution_metrics(monkeypatch):
     assert metrics["orders_canceled"] == 1
     assert metrics["orders_rejected"] == 1
     assert metrics["average_execution_latency_seconds"] == 1
+
+
+def test_profile_switch_preserves_conservative_and_pauses_entries(monkeypatch):
+    paused = []
+    monkeypatch.setattr(bot, "pause_entries", lambda: paused.append(True))
+    api = client()
+    assert api.get("/api/profiles").json()["active"] == "conservative"
+
+    aggressive = api.post("/api/profile", json={"profile": "aggressive_paper"})
+    assert aggressive.status_code == 200
+    assert aggressive.json()["trading_profile"] == "aggressive_paper"
+    assert aggressive.json()["trading_mode"] == "paper"
+    assert aggressive.json()["min_signal_score"] == 70
+    assert aggressive.json()["max_allocation_percent"] == 20
+    assert aggressive.json()["min_absolute_delta"] == 0.30
+    assert aggressive.json()["max_absolute_delta"] == 0.60
+    assert "directional_momentum" in aggressive.json()["enabled_strategies"]
+
+    conservative = api.post("/api/profile", json={"profile": "conservative"})
+    assert conservative.status_code == 200
+    assert conservative.json()["min_signal_score"] == 80
+    assert conservative.json()["max_allocation_percent"] == 15
+    assert "directional_momentum" not in conservative.json()["enabled_strategies"]
+
+    restored = api.post("/api/profile", json={"profile": "aggressive_paper"})
+    assert restored.json()["min_signal_score"] == 70
+    assert paused == [True, True, True]

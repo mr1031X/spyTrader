@@ -177,7 +177,8 @@ class Backtester:
 
     def run_underlying(self, underlying: pd.DataFrame, settings: BotSettings,
                        evaluation_start: datetime | None = None,
-                       evaluation_end: datetime | None = None) -> dict[str, Any]:
+                       evaluation_end: datetime | None = None,
+                       decision_limit: int | None = 500) -> dict[str, Any]:
         if underlying.empty:
             raise BacktestError("Historical underlying bars are required")
         required = {"timestamp", "symbol", "open", "high", "low", "close", "volume"}
@@ -270,8 +271,8 @@ class Backtester:
                     }
                     summary["last_candidate"] = decision
                     decisions.append(decision)
-                    if len(decisions) > 500:
-                        decisions = decisions[-500:]
+                    if decision_limit is not None and len(decisions) > decision_limit:
+                        decisions = decisions[-decision_limit:]
         symbol_results = []
         for summary in summaries.values():
             reasons = sorted(summary["rejection_counts"].items(), key=lambda pair: pair[1], reverse=True)
@@ -285,7 +286,7 @@ class Backtester:
             "evaluation_end": end.isoformat() if end is not None else None,
             "underlying_bars": len(data), "scans_completed": sum(item["scans"] for item in symbol_results),
             "candidate_count": sum(item["candidates"] for item in symbol_results),
-            "decisions": decisions, "decision_history_limit": 500,
+            "decisions": decisions, "decision_history_limit": decision_limit,
             "assumptions": {
                 "fills": "No options quotes, orders, P&L, or fills are simulated by underlying-only replay",
                 "scoring": "Technical points are normalized to 0–100; final option-aware qualification remains unevaluated",

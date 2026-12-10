@@ -22,6 +22,10 @@ class PositionSize:
     capital_allocated: float
     intended_stop_loss: float
     maximum_premium_loss: float
+    one_contract_cost: float = 0.0
+    required_one_contract_allocation_percent: float = 0.0
+    minimum_contract_boost_applied: bool = False
+    affordability_rejection: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,16 +77,32 @@ class RiskManager:
 
     def position_size(self, score: float, premium: float, multiplier: int, equity: float,
                       buying_power: float, settings: BotSettings) -> PositionSize:
-        allocation = allocation_for_score(score, settings)
-        allocation = min(allocation, settings.max_allocation_percent)
+        allocation = min(allocation_for_score(score, settings), settings.max_allocation_percent)
         budget = min(equity * allocation / 100, buying_power)
         contract_cost = premium * multiplier
+        required = contract_cost / equity * 100 if contract_cost > 0 and equity > 0 else 0.0
         quantity = floor(budget / contract_cost) if contract_cost > 0 else 0
+        boosted = False
+        rejection = None
+        if quantity == 0 and allocation > 0 and settings.trading_profile == "aggressive_paper":
+            maximum_budget = min(equity * settings.max_allocation_percent / 100, buying_power)
+            if contract_cost > 0 and maximum_budget + 1e-9 >= contract_cost:
+                allocation = min(settings.max_allocation_percent, max(allocation, required))
+                quantity = 1
+                boosted = True
+            elif contract_cost <= 0 or equity <= 0 or buying_power <= 0:
+                rejection = "INSUFFICIENT_BUYING_POWER"
+            elif required > settings.max_allocation_percent and equity * settings.max_allocation_percent / 100 < contract_cost:
+                rejection = "MAX_ALLOCATION_EXCEEDED"
+            else:
+                rejection = "INSUFFICIENT_BUYING_POWER"
         allocated = quantity * contract_cost
         return PositionSize(
             quantity=quantity, allocation_percent=allocation, capital_allocated=allocated,
             intended_stop_loss=allocated * settings.initial_stop_loss_percent / 100,
-            maximum_premium_loss=allocated,
+            maximum_premium_loss=allocated, one_contract_cost=contract_cost,
+            required_one_contract_allocation_percent=required,
+            minimum_contract_boost_applied=boosted, affordability_rejection=rejection,
         )
 
     def circuit_breakers(self, settings: BotSettings, daily: DailyState, weekly: WeeklyState,

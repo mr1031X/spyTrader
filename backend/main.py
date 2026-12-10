@@ -21,8 +21,9 @@ from .config import ROOT, BotSettings, get_env
 from .database import (
     AccountSnapshot, BacktestRecord, DailyState, EventLog, FillRecord, OpportunityDiagnosticRecord, OrderRecord,
     PositionRecord, SessionLocal, SettingsRecord, SignalRecord, TradeRecord, get_settings, init_db, log_event, save_settings,
+    switch_profile,
 )
-from .schemas import BacktestParameters, ControlRequest, EmergencyRequest, LiveActivationRequest, ModeRequest
+from .schemas import BacktestParameters, ControlRequest, EmergencyRequest, LiveActivationRequest, ModeRequest, ProfileRequest
 from .trading_bot import ET, TradingBot
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -109,12 +110,23 @@ def create_app() -> FastAPI:
             runtime.get("entries_enabled") and (runtime.get("clock") or {}).get("is_open")
             and not active_positions and (last_success is None or (now - last_success).total_seconds() > 120)
         )
+        execution = _execution_metrics(session, settings.trading_mode, now)
+        funnel = {
+            "market_scans": sum(item.scans for item in items),
+            "candidates": sum(item.raw_candidates for item in items),
+            "score_qualified": sum(item.score_qualified for item in items),
+            "contract_eligible": sum(item.contract_eligible for item in items),
+            "risk_approved": sum(item.risk_approved for item in items),
+            "orders_submitted": sum(item.orders_submitted for item in items),
+            "orders_filled": execution["orders_filled"],
+        }
         return {
             "symbols": [_diagnostic_dict(item) for item in items],
             "readiness": runtime.get("readiness"),
             "last_successful_scan": _iso(last_success), "scan_warning": scan_warning,
             "evaluation_status": "UNABLE_TO_EVALUATE" if scan_warning else "EVALUATING",
-            "execution": _execution_metrics(session, settings.trading_mode, now),
+            "funnel": funnel, "daily_outcome": _daily_outcome(scan_warning, funnel),
+            "execution": execution,
             "updated_at": now.isoformat(),
         }
 
@@ -130,6 +142,7 @@ def create_app() -> FastAPI:
             # Environment transitions and live authorization have a separate protected workflow.
             proposed = proposed.model_copy(update={
                 "trading_mode": current.trading_mode,
+                "trading_profile": current.trading_profile,
                 "live_trading_enabled": current.live_trading_enabled,
             })
             save_settings(session, proposed)
@@ -137,6 +150,26 @@ def create_app() -> FastAPI:
             return proposed.model_dump()
         except ValidationError as exc:
             raise HTTPException(422, exc.errors(include_context=False)) from exc
+
+    @app.get("/api/profiles")
+    def profiles(session: Session = Depends(db)):
+        current = current_settings(session)
+        return {
+            "active": current.trading_profile,
+            "profiles": [
+                {"id": "conservative", "label": "Conservative", "paper_only": False},
+                {"id": "aggressive_paper", "label": "Aggressive Paper", "paper_only": True},
+            ],
+        }
+
+    @app.post("/api/profile")
+    def select_profile(request: ProfileRequest, session: Session = Depends(db)):
+        try:
+            selected = switch_profile(session, request.profile)
+            bot.pause_entries()
+            return selected.model_dump()
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.get("/api/preflight")
     async def preflight(mode: str = "paper", fresh: bool = False):
@@ -417,12 +450,35 @@ def _diagnostic_dict(item: OpportunityDiagnosticRecord):
         "bullish_considered": item.bullish_considered, "bearish_considered": item.bearish_considered,
         "rejected_signals": item.rejected_signals, "qualified_signals": item.qualified_signals,
         "contracts_evaluated": item.contracts_evaluated, "contracts_rejected": item.contracts_rejected,
+        "raw_candidates": item.raw_candidates, "score_qualified": item.score_qualified,
+        "contract_eligible": item.contract_eligible, "risk_approved": item.risk_approved,
+        "orders_submitted": item.orders_submitted,
         "primary_rejections": [{"reason": reason, "count": count} for reason, count in reasons[:8]],
         "last_scan": item.last_scan, "recent_scans": item.recent_scans,
         "last_qualifying_signal": item.last_qualifying_signal,
         "last_order_attempt": item.last_order_attempt,
         "last_scan_at": _iso(item.last_scan_at),
     }
+
+
+def _daily_outcome(scan_warning: bool, funnel: dict[str, int]) -> dict[str, str | bool]:
+    if scan_warning:
+        code, detail, blocker = "UNABLE_TO_EVALUATE", "The scan loop is not completing during market hours.", True
+    elif not funnel["candidates"]:
+        code, detail, blocker = "NO_QUALIFIED_OPPORTUNITY", "Scans completed, but no raw technical candidates were generated.", False
+    elif not funnel["score_qualified"]:
+        code, detail, blocker = "NO_SCORE_QUALIFIED_OPPORTUNITY", "Candidates were generated, but none passed scoring.", False
+    elif not funnel["contract_eligible"]:
+        code, detail, blocker = "NO_ELIGIBLE_CONTRACT", "Score-qualified candidates did not produce an eligible contract.", False
+    elif not funnel["risk_approved"]:
+        code, detail, blocker = "RISK_OR_AFFORDABILITY_BLOCKED", "Contract-eligible signals did not receive risk approval and affordable sizing.", False
+    elif not funnel["orders_submitted"]:
+        code, detail, blocker = "EXECUTION_BLOCKER", "Risk-approved signals did not produce submitted orders.", True
+    elif not funnel["orders_filled"]:
+        code, detail, blocker = "ORDERS_NOT_FILLED", "Orders were submitted but no fill has been recorded.", False
+    else:
+        code, detail, blocker = "ORDERS_FILLED", "At least one order fill was recorded today.", False
+    return {"code": code, "detail": detail, "execution_blocker": blocker}
 
 
 def _execution_metrics(session: Session, mode: str, now: datetime):

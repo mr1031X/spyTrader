@@ -132,8 +132,9 @@ def test_underlying_replay_is_chronological_and_reports_technical_decisions(monk
         return original(self, symbol, one, five, fifteen, enabled, opening_minutes, news_unstable)
 
     monkeypatch.setattr(StrategyEngine, "evaluate_detailed", checked)
-    result = Backtester().run_underlying(underlying, BotSettings())
+    result = Backtester().run_underlying(underlying, BotSettings(), decision_limit=None)
     assert calls
+    assert result["decision_history_limit"] is None
     assert result["replay_type"] == "underlying"
     assert result["candidate_count"] > 0
     assert result["symbols"][0]["threshold_comparison"]["70"] > 0

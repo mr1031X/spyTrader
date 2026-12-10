@@ -1,4 +1,5 @@
 export type TradingMode = 'paper' | 'live'
+export type TradingProfile = 'conservative' | 'aggressive_paper'
 export type BotState = 'setup_required' | 'running' | 'paused' | 'error' | 'circuit_breaker'
 
 export interface ScoreWeights {
@@ -13,6 +14,7 @@ export interface ScoreWeights {
 
 export interface Settings {
   trading_mode: TradingMode
+  trading_profile: TradingProfile
   live_trading_enabled: boolean
   symbols: string[]
   max_trades_per_day: number
@@ -181,6 +183,11 @@ export interface OpportunitySymbol {
   qualified_signals: number
   contracts_evaluated: number
   contracts_rejected: number
+  raw_candidates: number
+  score_qualified: number
+  contract_eligible: number
+  risk_approved: number
+  orders_submitted: number
   primary_rejections: { reason: string; count: number }[]
   last_scan: ScanDecision
   last_qualifying_signal: ScanDecision | null
@@ -194,6 +201,16 @@ export interface OpportunityDiagnostics {
   last_successful_scan: string | null
   scan_warning: boolean
   evaluation_status: string
+  funnel: {
+    market_scans: number
+    candidates: number
+    score_qualified: number
+    contract_eligible: number
+    risk_approved: number
+    orders_submitted: number
+    orders_filled: number
+  }
+  daily_outcome: { code: string; detail: string; execution_blocker: boolean }
   execution: {
     orders_submitted: number
     orders_acknowledged: number

@@ -36,6 +36,7 @@ class ScoreWeights(BaseModel):
 
 class BotSettings(BaseModel):
     trading_mode: Literal["paper", "live"] = "paper"
+    trading_profile: Literal["conservative", "aggressive_paper"] = "conservative"
     live_trading_enabled: bool = False
     symbols: list[str] = Field(default_factory=lambda: ["SPY", "QQQ"])
     max_trades_per_day: int = Field(3, ge=1, le=20)
@@ -93,7 +94,7 @@ class BotSettings(BaseModel):
     @field_validator("enabled_strategies")
     @classmethod
     def valid_strategies(cls, value: list[str]) -> list[str]:
-        allowed = {"momentum_breakout", "trend_continuation", "vwap_reversal"}
+        allowed = {"momentum_breakout", "trend_continuation", "vwap_reversal", "directional_momentum"}
         if not set(value).issubset(allowed):
             raise ValueError("Unknown strategy")
         return value
@@ -114,7 +115,26 @@ class BotSettings(BaseModel):
             raise ValueError("Allocation tiers must satisfy minimum ≤ standard ≤ maximum")
         if self.min_absolute_delta > self.max_absolute_delta:
             raise ValueError("Minimum delta cannot exceed maximum delta")
+        if self.trading_profile == "aggressive_paper" and self.trading_mode != "paper":
+            raise ValueError("Aggressive Paper is restricted to Alpaca Paper")
+        if self.trading_profile != "aggressive_paper" and "directional_momentum" in self.enabled_strategies:
+            raise ValueError("Directional momentum requires the Aggressive Paper profile")
         return self
+
+
+def aggressive_paper_settings(current: BotSettings) -> BotSettings:
+    values = current.model_dump()
+    strategies = list(dict.fromkeys([*current.enabled_strategies, "directional_momentum"]))
+    values.update({
+        "trading_mode": "paper", "trading_profile": "aggressive_paper", "live_trading_enabled": False,
+        "min_signal_score": 70, "max_allocation_percent": 20,
+        "max_trades_per_day": 3, "max_open_positions": 1,
+        "initial_stop_loss_percent": 10, "trailing_activation_percent": 20,
+        "trailing_distance_percent": 10, "fixed_profit_target_enabled": False,
+        "min_absolute_delta": 0.30, "max_absolute_delta": 0.60,
+        "enabled_strategies": strategies,
+    })
+    return BotSettings.model_validate(values)
 
 
 class Environment(BaseSettings):

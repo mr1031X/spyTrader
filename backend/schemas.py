@@ -25,6 +25,10 @@ class ModeRequest(BaseModel):
     mode: Literal["paper", "live"]
 
 
+class ProfileRequest(BaseModel):
+    profile: Literal["conservative", "aggressive_paper"]
+
+
 class BacktestParameters(BaseModel):
     name: str = Field(default="Historical quote replay", max_length=120)
     initial_equity: float = Field(default=10_000, gt=0)

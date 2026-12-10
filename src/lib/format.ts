@@ -17,6 +17,7 @@ export const percent = (value: number | null | undefined, digits = 1) =>
 export const strategyName = (value: string) => ({
   momentum_breakout: 'Momentum breakout',
   trend_continuation: 'Trend continuation',
+  directional_momentum: 'Directional momentum',
   vwap_reversal: 'VWAP reversal',
   recovered_broker_position: 'Recovered position',
 }[value] || value.replaceAll('_', ' '))

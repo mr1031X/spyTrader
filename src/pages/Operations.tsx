@@ -8,7 +8,7 @@ import { Badge, DataLabel, EmptyState, Metric, PageHeader, Panel, StatusDot } fr
 import PositionPanel from '@/components/PositionPanel'
 
 export default function Operations() {
-  const { status } = useDashboard()
+  const { status, busy, selectProfile } = useDashboard()
   const navigate = useNavigate()
   const { data: events } = usePolling<EventItem[]>('/events', 5000)
   const { data: diagnostics } = usePolling<OpportunityDiagnostics>('/diagnostics', 5000)
@@ -30,6 +30,21 @@ export default function Operations() {
         </section>
       )}
       {status?.last_error && status.state !== 'setup_required' && <div className="alert-critical" role="alert"><CircleAlert size={17} /><span>{status.last_error}</span></div>}
+
+      {status && settings && <Panel title="Trading profile" subtitle="Selecting a profile pauses entries; Start / Resume still requires risk acknowledgment"
+        action={<Badge tone={settings.trading_profile === 'aggressive_paper' ? 'warning' : 'neutral'}>{settings.trading_profile === 'aggressive_paper' ? 'Paper-only experiment' : 'Conservative'}</Badge>}>
+        <div className="flex flex-wrap gap-2">
+          <button className={`button ${settings.trading_profile === 'conservative' ? 'button-primary' : 'button-secondary'}`} disabled={busy === 'profile' || settings.trading_profile === 'conservative'} onClick={() => void selectProfile('conservative')}>Conservative</button>
+          <button className={`button ${settings.trading_profile === 'aggressive_paper' ? 'button-primary' : 'button-secondary'}`} disabled={busy === 'profile' || settings.trading_profile === 'aggressive_paper' || status.mode !== 'paper'} onClick={() => void selectProfile('aggressive_paper')}>Aggressive Paper</button>
+        </div>
+        <div className="mt-4 grid gap-3 text-xs sm:grid-cols-4">
+          <div><DataLabel>Minimum score</DataLabel><p className="mt-1 text-lg">{settings.min_signal_score}</p></div>
+          <div><DataLabel>Maximum allocation</DataLabel><p className="mt-1 text-lg">{settings.max_allocation_percent}%</p></div>
+          <div><DataLabel>Absolute delta</DataLabel><p className="mt-1 text-lg">{settings.min_absolute_delta.toFixed(2)}–{settings.max_absolute_delta.toFixed(2)}</p></div>
+          <div><DataLabel>Stops / trailing</DataLabel><p className="mt-1 text-lg">{settings.initial_stop_loss_percent}% / +{settings.trailing_activation_percent}% · {settings.trailing_distance_percent}%</p></div>
+        </div>
+        <p className="mt-3 text-xs text-muted-foreground">{settings.trading_profile === 'aggressive_paper' ? 'Directional momentum is enabled. One-contract affordability may raise a qualifying score tier only up to the 20% equity and buying-power caps. Live trading remains disabled for this profile.' : 'Existing score tiers, contract filters, and strategy behavior are preserved.'}</p>
+      </Panel>}
 
       <div className="metrics-grid">
         <Metric label="Account equity" value={money(account?.equity)} detail="Alpaca reported" />
@@ -102,6 +117,15 @@ function OpportunityPanel({ diagnostics }: { diagnostics?: OpportunityDiagnostic
         </section>
       })}
     </div>
+    {diagnostics?.daily_outcome && <div className={`mt-4 flex items-start gap-3 border p-3 text-xs ${diagnostics.daily_outcome.execution_blocker ? 'border-critical/50 text-critical' : 'border-border text-muted-foreground'}`}>
+      <Badge tone={diagnostics.daily_outcome.execution_blocker ? 'negative' : 'neutral'}>{diagnostics.daily_outcome.code.replaceAll('_', ' ')}</Badge><span>{diagnostics.daily_outcome.detail}</span>
+    </div>}
+    {diagnostics?.funnel && <div className="mt-4 grid grid-cols-3 gap-px border border-border bg-border text-center sm:grid-cols-7">
+      <ExecutionMetric label="Market scans" value={diagnostics.funnel.market_scans} /><ExecutionMetric label="Candidates" value={diagnostics.funnel.candidates} />
+      <ExecutionMetric label="Score qualified" value={diagnostics.funnel.score_qualified} /><ExecutionMetric label="Contract eligible" value={diagnostics.funnel.contract_eligible} />
+      <ExecutionMetric label="Risk approved" value={diagnostics.funnel.risk_approved} /><ExecutionMetric label="Orders submitted" value={diagnostics.funnel.orders_submitted} />
+      <ExecutionMetric label="Orders filled" value={diagnostics.funnel.orders_filled} />
+    </div>}
     <div className="mt-4 grid grid-cols-3 gap-px border border-border bg-border text-center sm:grid-cols-6">
       <ExecutionMetric label="Submitted" value={execution?.orders_submitted} /><ExecutionMetric label="Acknowledged" value={execution?.orders_acknowledged} />
       <ExecutionMetric label="Filled" value={execution?.orders_filled} /><ExecutionMetric label="Canceled" value={execution?.orders_canceled} />

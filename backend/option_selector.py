@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+import logging
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from .broker import AlpacaBroker
@@ -45,9 +46,11 @@ class SelectionResult:
 
 
 class OptionSelector:
-    def __init__(self, broker: AlpacaBroker, market_data: MarketDataService):
+    def __init__(self, broker: AlpacaBroker, market_data: MarketDataService,
+                 observation_callback: Callable | None = None):
         self.broker = broker
         self.market_data = market_data
+        self.observation_callback = observation_callback
         self.last_result = SelectionResult()
 
     def select(self, candidate: SignalCandidate, settings: BotSettings, equity: float) -> SelectedOption | None:
@@ -76,6 +79,11 @@ class OptionSelector:
         for contract in nearby[50:]:
             result.rejections.append({"symbol": contract.symbol, "reason": "CHAIN_EVALUATION_LIMIT"})
         snapshots = self.market_data.option_snapshots(considered)
+        if self.observation_callback is not None:
+            try:
+                self.observation_callback(candidate, settings, snapshots)
+            except Exception:
+                logging.getLogger(__name__).exception("Could not record candidate option quotes")
         by_symbol = {snapshot.contract.symbol: snapshot for snapshot in snapshots}
         ranked: list[SelectedOption] = []
         for contract in considered:

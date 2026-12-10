@@ -2,7 +2,7 @@ import { createContext, useContext, useMemo, useState, type ReactNode } from 're
 import { toast } from 'sonner'
 import { post, put } from '@/lib/api'
 import { usePolling } from '@/hooks/use-polling'
-import type { Settings, Status } from '@/types'
+import type { Settings, Status, TradingProfile } from '@/types'
 
 interface DashboardContextValue {
   status: Status | null
@@ -12,6 +12,7 @@ interface DashboardContextValue {
   busy: string | null
   control: (action: 'start' | 'pause' | 'resume' | 'stop', acknowledge?: boolean) => Promise<boolean>
   saveSettings: (settings: Settings) => Promise<boolean>
+  selectProfile: (profile: TradingProfile) => Promise<boolean>
   emergency: () => Promise<boolean>
 }
 
@@ -44,6 +45,18 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         return true
       } catch (reason) {
         toast.error(reason instanceof Error ? reason.message : 'Could not save settings')
+        return false
+      } finally { setBusy(null) }
+    },
+    selectProfile: async (profile) => {
+      setBusy('profile')
+      try {
+        await post('/profile', { profile })
+        toast.success(`${profile === 'aggressive_paper' ? 'Aggressive Paper' : 'Conservative'} selected. Entries are paused until you acknowledge risk and resume.`)
+        await refresh()
+        return true
+      } catch (reason) {
+        toast.error(reason instanceof Error ? reason.message : 'Could not select profile')
         return false
       } finally { setBusy(null) }
     },
